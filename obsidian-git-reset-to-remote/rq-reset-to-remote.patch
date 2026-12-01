@@ -1,0 +1,298 @@
+diff --git a/manifest.json b/manifest.json
+index a64bcac..69dfeac 100644
+--- a/manifest.json
++++ b/manifest.json
+@@ -6,5 +6,5 @@
+     "description": "Integrate Git version control with automatic backup and other advanced features.",
+     "isDesktopOnly": false,
+     "fundingUrl": "https://ko-fi.com/vinzent",
+-    "version": "2.38.5"
++    "version": "2.38.5-rq.1"
+ }
+diff --git a/src/commands.ts b/src/commands.ts
+index 89050be..90d41fd 100644
+--- a/src/commands.ts
++++ b/src/commands.ts
+@@ -1,11 +1,14 @@
+ import { Notice, Platform, TFolder, WorkspaceLeaf } from "obsidian";
+ import { HISTORY_VIEW_CONFIG, SOURCE_CONTROL_VIEW_CONFIG } from "./constants";
++import { IsomorphicGit } from "./gitManager/isomorphicGit";
+ import { SimpleGit } from "./gitManager/simpleGit";
+ import ObsidianGit from "./main";
+ import { openHistoryInGitHub, openLineInGitHub } from "./openInGitHub";
+ import { ChangedFilesModal } from "./ui/modals/changedFilesModal";
+ import { GeneralModal } from "./ui/modals/generalModal";
+ import { IgnoreModal } from "./ui/modals/ignoreModal";
++import { ResetToRemoteModal } from "./ui/modals/resetToRemoteModal";
++import { buildResetCommand, resetCommandNoticeText } from "./resetToRemote";
+ import { assertNever } from "./utils";
+ import { togglePreviewHunk } from "./editor/signs/tooltip";
+ 
+@@ -129,6 +132,46 @@ export function addCommmands(plugin: ObsidianGit) {
+         callback: () => plugin.promiseQueue.addTask(() => plugin.fetch()),
+     });
+ 
++    plugin.addCommand({
++        id: "reset-to-remote",
++        name: "Reset local branch to remote (discard local changes)",
++        icon: "rotate-ccw",
++        callback: () =>
++            plugin.promiseQueue.addTask(async () => {
++                if (!(await plugin.isAllInitialized())) return;
++                const info = await plugin.gitManager.branchInfo();
++                if (plugin.gitManager instanceof SimpleGit) {
++                    const command = buildResetCommand({
++                        vaultPath: plugin.gitManager.absoluteRepoPath,
++                        remote: info.tracking?.split("/")[0] ?? "origin",
++                        branch: info.current ?? "main",
++                    });
++                    const copied = await navigator.clipboard
++                        .writeText(command)
++                        .then(() => true)
++                        .catch(() => false);
++                    new Notice(resetCommandNoticeText(command, copied), 0);
++                    return;
++                }
++                if (!(plugin.gitManager instanceof IsomorphicGit)) return;
++                const confirmed = await new ResetToRemoteModal(
++                    plugin.app,
++                    info.tracking ?? ""
++                ).openAndGetResult();
++                if (!confirmed) return;
++                try {
++                    const res = await plugin.gitManager.resetToRemote();
++                    res.warnings.forEach((w) => new Notice(w));
++                    plugin.displayMessage(
++                        `Reset to ${info.tracking}. Backup branch: ${res.backupBranch}. HEAD is now ${res.head.slice(0, 7)}.`
++                    );
++                    await plugin.refresh();
++                } catch (e) {
++                    plugin.displayError(e);
++                }
++            }),
++    });
++
+     plugin.addCommand({
+         id: "switch-to-remote-branch",
+         name: "Switch to remote branch",
+diff --git a/src/gitManager/isomorphicGit.ts b/src/gitManager/isomorphicGit.ts
+index 2d7eeeb..61c8912 100644
+--- a/src/gitManager/isomorphicGit.ts
++++ b/src/gitManager/isomorphicGit.ts
+@@ -25,6 +25,7 @@ import { GeneralModal } from "../ui/modals/generalModal";
+ import { splitRemoteBranch, worthWalking } from "../utils";
+ import { GitManager } from "./gitManager";
+ import { MyAdapter } from "./myAdapter";
++import { resetToRemote, type ResetToRemoteResult } from "../resetToRemote";
+ import diff3Merge from "diff3";
+ 
+ export class IsomorphicGit extends GitManager {
+@@ -558,6 +559,34 @@ export class IsomorphicGit extends GitManager {
+         }
+     }
+ 
++    async resetToRemote(): Promise<ResetToRemoteResult> {
++        const { current, remote } = await this.branchInfo();
++        if (!current) throw new Error("There is no current branch");
++        const result = await this.wrapFS(
++            resetToRemote({
++                git,
++                repo: this.getRepo(),
++                remote,
++                branch: current,
++                now: new Date(),
++                fetch: () => this.fetch(remote),
++                commitAll: async (message) => {
++                    await this.commitAll({ message });
++                },
++                pushBackup: async (backupBranch) => {
++                    await git.push({
++                        ...this.getRepo(),
++                        remote,
++                        ref: backupBranch,
++                        remoteRef: `refs/heads/${backupBranch}`,
++                    });
++                },
++            })
++        );
++        this.plugin.localStorage.setConflict(false);
++        return result;
++    }
++
+     async push(): Promise<number> {
+         if (!(await this.canPush())) {
+             return 0;
+diff --git a/src/resetToRemote.ts b/src/resetToRemote.ts
+new file mode 100644
+index 0000000..1c6e4b0
+--- /dev/null
++++ b/src/resetToRemote.ts
+@@ -0,0 +1,114 @@
++import type git from "isomorphic-git";
++import type { FsClient } from "isomorphic-git";
++
++type Git = typeof git;
++interface Repo {
++    fs: FsClient;
++    dir: string;
++    gitdir?: string;
++}
++
++export interface ResetToRemoteDeps {
++    git: Git;
++    repo: Repo;
++    remote: string;
++    branch: string;
++    now: Date;
++    fetch: () => Promise<void>;
++    commitAll: (message: string) => Promise<void>;
++    pushBackup: (backupBranch: string) => Promise<void>;
++}
++
++export interface ResetToRemoteResult {
++    backupBranch: string;
++    head: string;
++    backupPushed: boolean;
++    warnings: string[];
++}
++
++function pad(n: number): string {
++    return String(n).padStart(2, "0");
++}
++
++export function backupBranchName(now: Date): string {
++    const date = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
++    const time = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
++    return `phone-backup-${date}-${time}`;
++}
++
++/**
++ * Makes the local branch identical to the remote branch. Everything local is
++ * kept on a backup branch first, so nothing is lost.
++ */
++export async function resetToRemote(
++    deps: ResetToRemoteDeps
++): Promise<ResetToRemoteResult> {
++    const { git, repo, remote, branch } = deps;
++    const warnings: string[] = [];
++    const backupBranch = backupBranchName(deps.now);
++
++    await deps.fetch();
++    const remoteTip = await git.resolveRef({
++        ...repo,
++        ref: `refs/remotes/${remote}/${branch}`,
++    });
++
++    const matrix = await git.statusMatrix(repo);
++    if (
++        matrix.some(
++            ([, head, workdir, stage]) =>
++                head !== 1 || workdir !== 1 || stage !== 1
++        )
++    ) {
++        await deps.commitAll(`backup before reset to ${remote}/${branch}`);
++    }
++
++    const localHead = await git.resolveRef({ ...repo, ref: "HEAD" });
++    await git.branch({ ...repo, ref: backupBranch, object: localHead });
++
++    let backupPushed = true;
++    try {
++        await deps.pushBackup(backupBranch);
++    } catch (e) {
++        backupPushed = false;
++        warnings.push(
++            `Backup branch ${backupBranch} was not pushed: ${e instanceof Error ? e.message : String(e)}`
++        );
++    }
++
++    await git.writeRef({
++        ...repo,
++        ref: `refs/heads/${branch}`,
++        value: remoteTip,
++        force: true,
++    });
++    await git.checkout({ ...repo, ref: branch, force: true });
++
++    return { backupBranch, head: remoteTip, backupPushed, warnings };
++}
++
++function shellDoubleQuoteEscape(s: string): string {
++    return s.replace(/[\\"$`]/g, "\\$&");
++}
++
++export function buildResetCommand({
++    vaultPath,
++    remote,
++    branch,
++}: {
++    vaultPath: string;
++    remote: string;
++    branch: string;
++}): string {
++    return `cd "${shellDoubleQuoteEscape(vaultPath)}" && git fetch ${remote} && git branch backup-$(date +%Y%m%d-%H%M%S) && git reset --hard ${remote}/${branch}`;
++}
++
++export function resetCommandNoticeText(
++    command: string,
++    copied: boolean
++): string {
++    const clipboard = copied
++        ? "The command has been copied to the clipboard."
++        : "The command could not be copied to the clipboard, copy it from here.";
++    return `Reset to remote only runs on mobile. On desktop, close Obsidian and run this in a terminal:\n\n${command}\n\n${clipboard}`;
++}
+diff --git a/src/ui/modals/resetToRemoteModal.ts b/src/ui/modals/resetToRemoteModal.ts
+new file mode 100644
+index 0000000..1f635c2
+--- /dev/null
++++ b/src/ui/modals/resetToRemoteModal.ts
+@@ -0,0 +1,48 @@
++import type { App } from "obsidian";
++import { Modal } from "obsidian";
++
++export class ResetToRemoteModal extends Modal {
++    private resolve: ((value: boolean) => void) | null = null;
++
++    constructor(
++        app: App,
++        private readonly remoteBranch: string
++    ) {
++        super(app);
++    }
++
++    openAndGetResult(): Promise<boolean> {
++        this.open();
++        return new Promise<boolean>((resolve) => {
++            this.resolve = resolve;
++        });
++    }
++
++    onOpen() {
++        const { contentEl, titleEl } = this;
++        titleEl.setText("Reset local branch to remote");
++        contentEl
++            .createEl("p")
++            .setText(
++                `All local changes are discarded and the local branch is replaced by ${this.remoteBranch}. Your current state is first saved on a new backup branch, which is also pushed if possible.`
++            );
++        const div = contentEl.createDiv({ cls: "modal-button-container" });
++        div.createEl("button", {
++            cls: "mod-warning",
++            text: "Reset",
++        }).addEventListener("click", () => {
++            this.resolve?.(true);
++            this.resolve = null;
++            this.close();
++        });
++        div.createEl("button", { text: "Cancel" }).addEventListener(
++            "click",
++            () => this.close()
++        );
++    }
++
++    onClose() {
++        this.contentEl.empty();
++        this.resolve?.(false);
++    }
++}

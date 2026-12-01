@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
 import {
-    author, exists, fs, git, nodeHttp, read, setupWorld,
+    author, exists, fs, git, nodeHttp, read, setupWorld, tmpdir,
 } from "./helpers.mjs";
 
 const mod = await import(pathToFileURL(process.env.RESET_MODULE).href);
@@ -57,15 +58,56 @@ describe("precondition: the failure being recovered from", () => {
     before(async () => { w = await setupWorld(); });
     after(() => w.close());
 
-    it("isomorphic-git merge throws MergeNotSupportedError on delete-vs-modify", async () => {
+    it("delete-vs-modify is a MergeConflictError, which the plugin's mergeDriver path handles", async () => {
         await wedge(w);
         await assert.rejects(
             git.merge({
                 fs, dir: w.phone, ours: "main", theirs: "origin/main",
                 author, abortOnConflict: false,
             }),
-            (e) => e.code === "MergeNotSupportedError"
+            (e) => e.code === "MergeConflictError"
         );
+    });
+
+    it("a file replaced by a folder on one side and edited on the other throws MergeNotSupportedError", async () => {
+        const w2 = await setupWorld();
+        try {
+            fs.rmSync(path.join(w2.mac, "b.md"));
+            fs.mkdirSync(path.join(w2.mac, "b.md"));
+            fs.writeFileSync(path.join(w2.mac, "b.md", "x.md"), "x\n");
+            await w2.commit(w2.mac, "mac turns b.md into a folder");
+            await w2.push(w2.mac);
+            fs.writeFileSync(path.join(w2.phone, "b.md"), "b-phone\n");
+            await w2.commit(w2.phone, "phone edits b.md");
+            await w2.fetch(w2.phone);
+            await assert.rejects(
+                git.merge({
+                    fs, dir: w2.phone, ours: "main", theirs: "origin/main",
+                    author, abortOnConflict: false,
+                }),
+                (e) => e.code === "MergeNotSupportedError"
+            );
+        } finally { await w2.close(); }
+    });
+
+    it("a criss-cross history (two merge bases) throws MergeNotSupportedError", async () => {
+        const dir = tmpdir("criss-cross");
+        try {
+            const sh = (...args) =>
+                execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { stdio: "pipe" });
+            execFileSync("git", ["init", "-b", "main", dir], { stdio: "pipe" });
+            const commitFile = (f, c, m) => { fs.writeFileSync(path.join(dir, f), c); sh("add", "."); sh("commit", "-m", m); };
+            commitFile("base.md", "base\n", "base");
+            sh("checkout", "-b", "x"); commitFile("x.md", "x\n", "x1");
+            sh("checkout", "main"); sh("checkout", "-b", "y"); commitFile("y.md", "y\n", "y1");
+            sh("branch", "x-old", "x");
+            sh("checkout", "x"); sh("merge", "--no-ff", "-m", "x merges y", "y");
+            sh("checkout", "y"); sh("merge", "--no-ff", "-m", "y merges x-old", "x-old");
+            await assert.rejects(
+                git.merge({ fs, dir, ours: "x", theirs: "y", author, abortOnConflict: false }),
+                (e) => e.code === "MergeNotSupportedError"
+            );
+        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
     });
 });
 
