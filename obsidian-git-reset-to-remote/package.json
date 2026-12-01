@@ -1,0 +1,13 @@
+{
+    "name": "obsidian-git-reset-to-remote-tests",
+    "private": true,
+    "type": "module",
+    "description": "Test harness for the reset-to-remote patch of the Obsidian Git plugin",
+    "scripts": {
+        "test": "node test/run.mjs"
+    },
+    "devDependencies": {
+        "esbuild": "^0.25.0",
+        "isomorphic-git": "1.37.4"
+    }
+}
